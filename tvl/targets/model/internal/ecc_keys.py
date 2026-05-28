@@ -21,13 +21,15 @@ from pydantic import BaseModel
 from typing_extensions import Self
 
 from ....crypto.ecdsa import (
+    ECDSA_G,
     ECDSA_KEY_SIZE,
+    P256_PARAMETERS,
     SignatureError,
     ecdsa_key_setup,
     ecdsa_sign,
     is_private_key_valid,
 )
-from ....crypto.eddsa import EDDSA_KEY_SIZE, eddsa_key_setup, eddsa_sign
+from ....crypto.eddsa import EDDSA_B, EDDSA_KEY_SIZE, eddsa_key_setup, eddsa_sign
 from ....typing_utils import FixedSizeBytes
 from ....utils import iter_subclasses
 from .generic_partition import GenericModel
@@ -57,6 +59,14 @@ class ECCKeyDoesNotExistInSlotError(ECCKeyError):
 
 class CurveMismatchError(ECCKeyError):
     pass
+
+
+class MaskInvalidError(ECCKeyError):
+    """The host-supplied mask violated the bit-zero constraints."""
+
+
+class ScalarZeroError(ECCKeyError):
+    """(priv XOR mask) reduces to the zero scalar — refusing to sign."""
 
 
 class SignatureFailedError(ECCKeyError):
@@ -361,6 +371,144 @@ class EccKeys:
         if not isinstance(key := self._get_key(slot), EdDSAKeyMemLayout):
             raise CurveMismatchError("Key has wrong curve type for EdDSA signing.")
         return eddsa_sign(key.s, key.prefix, key.a, message, handshake_hash, nonce)
+
+    # ------------------------------------------------------------------
+    #  Masked ECC operations (added 2026-05-28; hardened 2026-05-28)
+    #
+    #  Mask is a 32-byte little-endian integer. The chip silently zeros
+    #  the bits that would break curve invariants before XOR'ing into the
+    #  slot scalar — host may pass any 32-byte value:
+    #
+    #    ECDSA P-256:  mask[31] &= 0x7F            (bit 255 = 0)
+    #    Ed25519:      mask[0]  &= 0xF8            (bits 0..2 = 0)
+    #                  mask[31] &= 0x3F            (bits 254,255 = 0)
+    #
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _clamp_mask_p256(mask: bytes) -> bytes:
+        """Force ECDSA-safe bits: keep mask < 2^255 (so mask < q, and one
+        conditional subtract after XOR brings d_eff into [0, q-1])."""
+        if len(mask) != KEY_SIZE:
+            raise MaskInvalidError(f"Mask must be {KEY_SIZE} bytes, got {len(mask)}.")
+        clamped = bytearray(mask)
+        clamped[31] &= 0x7F
+        return bytes(clamped)
+
+    @staticmethod
+    def _clamp_mask_ed25519(mask: bytes) -> bytes:
+        """Force Ed25519-clamping-preserving bits: zero integer bits
+        0,1,2,254,255 so XOR with the post-clamp scalar `s` cannot disturb
+        any of `s`'s four clamping invariants."""
+        if len(mask) != KEY_SIZE:
+            raise MaskInvalidError(f"Mask must be {KEY_SIZE} bytes, got {len(mask)}.")
+        clamped = bytearray(mask)
+        clamped[0] &= 0xF8
+        clamped[31] &= 0x3F
+        return bytes(clamped)
+
+    @staticmethod
+    def _ecdsa_d_xor_mask(d_be: bytes, mask_le: bytes) -> bytes:
+        """Apply ECDSA-clamped mask to private scalar d. d is stored big-
+        endian, mask is little-endian per the chip wire format. Returns
+        d_eff big-endian, reduced mod q.
+        """
+        d_int = int.from_bytes(d_be, byteorder="big")
+        mask_int = int.from_bytes(
+            EccKeys._clamp_mask_p256(mask_le), byteorder="little"
+        )
+        d_eff = (d_int ^ mask_int) % P256_PARAMETERS.q
+        if d_eff == 0:
+            raise ScalarZeroError("(d XOR mask) reduces to zero; refusing to sign.")
+        return d_eff.to_bytes(32, byteorder="big")
+
+    @staticmethod
+    def _eddsa_s_xor_mask(s_le: bytes, mask_le: bytes) -> bytes:
+        """Apply Ed25519-clamped mask to scalar s. Both s and mask are
+        little-endian. Returns s_eff little-endian; mod ℓ happens later
+        inside the scalar mult.
+        """
+        s_int = int.from_bytes(s_le, byteorder="little")
+        mask_int = int.from_bytes(
+            EccKeys._clamp_mask_ed25519(mask_le), byteorder="little"
+        )
+        s_eff = s_int ^ mask_int
+        # With Ed25519 clamping (bit 254 = 1) preserved, s_eff cannot be 0.
+        # Keep the guard anyway in case of future format changes.
+        if s_eff == 0:
+            raise ScalarZeroError("(s XOR mask) is zero; refusing to sign.")
+        return s_eff.to_bytes(32, byteorder="little")
+
+    def ecc_key_mask_read(self, slot: int, mask: bytes) -> Tuple[int, bytes, int]:
+        """Read the public key for (priv ⊕ clamped_mask) without modifying
+        slot state. The clamp is selected from the slot's curve metadata.
+
+        Returns:
+            (curve, pubkey_bytes, origin)
+        """
+        if len(mask) != KEY_SIZE:
+            raise MaskInvalidError(f"Mask must be {KEY_SIZE} bytes, got {len(mask)}.")
+        key = self._get_key(slot)
+
+        if isinstance(key, ECDSAKeyMemLayout):
+            d_eff = self._ecdsa_d_xor_mask(key.d, mask)
+            d_int = int.from_bytes(d_eff, byteorder="big")
+            pub_pt = ECDSA_G * d_int
+            pub = (int(pub_pt.x).to_bytes(32, "big")
+                   + int(pub_pt.y).to_bytes(32, "big"))
+            return key.CURVE, pub, key.origin
+
+        if isinstance(key, EdDSAKeyMemLayout):
+            s_eff = self._eddsa_s_xor_mask(key.s, mask)
+            s_int = int.from_bytes(s_eff, byteorder="little")
+            a_pt = EDDSA_B * s_int
+            # Ed25519 pubkey encoding: little-endian y with sign bit of x in MSB
+            a_enc = int(a_pt.y) | ((int(a_pt.x) & 1) << 255)
+            return key.CURVE, a_enc.to_bytes(32, byteorder="little"), key.origin
+
+        raise CurveMismatchError("Unknown key type for ECC_Key_Mask_Read.")
+
+    def ecdsa_mask_sign(
+        self,
+        slot: int,
+        message_hash: bytes,
+        mask: bytes,
+        handshake_hash: bytes,
+        nonce: bytes,
+    ) -> Tuple[bytes, bytes]:
+        """ECDSA sign using (d ⊕ clamped_mask) mod q as the signing scalar.
+        Mask bit 255 is silently zeroed. TMAC nonce-mask w stays as derived
+        from the original d at key setup (not re-derived for d_eff).
+        """
+        if not isinstance(key := self._get_key(slot), ECDSAKeyMemLayout):
+            raise CurveMismatchError("Key has wrong curve type for ECDSA signing.")
+        d_eff = self._ecdsa_d_xor_mask(key.d, mask)
+        try:
+            return ecdsa_sign(d_eff, key.w, message_hash, handshake_hash, nonce)
+        except SignatureError as exc:
+            raise SignatureFailedError(exc) from None
+
+    def eddsa_mask_sign(
+        self,
+        slot: int,
+        message: bytes,
+        mask: bytes,
+        handshake_hash: bytes,
+        nonce: bytes,
+    ) -> Tuple[bytes, bytes]:
+        """Ed25519 sign using (s ⊕ clamped_mask) as the scalar. Mask bits
+        0,1,2,254,255 are silently zeroed so the post-XOR scalar preserves
+        all four Ed25519 clamping invariants. Recomputes a_eff = s_eff·B
+        because Ed25519 mixes the pubkey into the e-hash.
+        """
+        if not isinstance(key := self._get_key(slot), EdDSAKeyMemLayout):
+            raise CurveMismatchError("Key has wrong curve type for EdDSA signing.")
+        s_eff = self._eddsa_s_xor_mask(key.s, mask)
+        s_int = int.from_bytes(s_eff, byteorder="little")
+        a_pt = EDDSA_B * s_int
+        a_enc = int(a_pt.y) | ((int(a_pt.x) & 1) << 255)
+        a_eff = a_enc.to_bytes(32, byteorder="little")
+        return eddsa_sign(s_eff, key.prefix, a_eff, message, handshake_hash, nonce)
 
 
 class ECDSAKeyMemLayoutModel(BaseModel):

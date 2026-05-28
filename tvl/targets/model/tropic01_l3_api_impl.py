@@ -10,8 +10,14 @@ from ...api.l3_api import (
     TsL3EccKeyReadResult,
     TsL3EccKeyStoreCommand,
     TsL3EccKeyStoreResult,
+    TsL3EcdsaMaskSignCommand,
+    TsL3EcdsaMaskSignResult,
     TsL3EcdsaSignCommand,
     TsL3EcdsaSignResult,
+    TsL3EccKeyMaskReadCommand,
+    TsL3EccKeyMaskReadResult,
+    TsL3EddsaMaskSignCommand,
+    TsL3EddsaMaskSignResult,
     TsL3EddsaSignCommand,
     TsL3EddsaSignResult,
     TsL3IConfigReadCommand,
@@ -68,6 +74,8 @@ from .internal.ecc_keys import (
     ECCKeyDoesNotExistInSlotError,
     ECCKeyExistsInSlotError,
     ECCKeySetupError,
+    MaskInvalidError,
+    ScalarZeroError,
     SignatureFailedError,
 )
 from .internal.mac_and_destroy import MacAndDestroyF1, MacAndDestroyF2
@@ -707,6 +715,115 @@ class L3APIImplementation(L3API):
 
         self.logger.debug("Signed message with EdDSA: r=%s; s=%s.", r, s)
         return TsL3EddsaSignResult(result=L3ResultFieldEnum.OK, r=r, s=s)
+
+    # ------------------------------------------------------------------
+    #  Masked ECC operations (added 2026-05-28)
+    #
+    #  Access privileges reuse the corresponding unmasked op's UAP config:
+    #  ECC_KEY_MASK_READ → cfg_uap_ecc_key_read, ECDSA_MASK_SIGN →
+    #  cfg_uap_ecdsa_sign, EDDSA_MASK_SIGN → cfg_uap_eddsa_sign.
+    # ------------------------------------------------------------------
+
+    def ts_l3_ecc_key_mask_read(
+        self, command: TsL3EccKeyMaskReadCommand
+    ) -> TsL3EccKeyMaskReadResult:
+        config = self.config.cfg_uap_ecc_key_read
+        self._check_ranged_access_privileges(
+            (slot := command.slot.value),
+            [
+                ("read_ecckey_slot_0_7", config.read_ecckey_slot_0_7),
+                ("read_ecckey_slot_8_15", config.read_ecckey_slot_8_15),
+                ("read_ecckey_slot_16_23", config.read_ecckey_slot_16_23),
+                ("read_ecckey_slot_24_31", config.read_ecckey_slot_24_31),
+            ],
+            raise_on_failure=L3ProcessingErrorUnauthorized,
+        )
+
+        mask_bytes = command.mask.to_bytes()
+        self.logger.debug("ECC key mask read on slot=%d.", slot)
+        try:
+            curve, pub_key, origin = self.r_ecc_keys.ecc_key_mask_read(slot, mask_bytes)
+        except (ECCKeyDoesNotExistInSlotError, CurveMismatchError, MaskInvalidError,
+                ScalarZeroError) as exc:
+            self.logger.info(exc)
+            raise L3ProcessingError(
+                result=TsL3EccKeyMaskReadResult.ResultEnum.INVALID_KEY
+            ) from None
+
+        return TsL3EccKeyMaskReadResult(
+            result=L3ResultFieldEnum.OK,
+            curve=curve,
+            origin=origin,
+            pub_key=pub_key,
+        )
+
+    def ts_l3_ecdsa_mask_sign(
+        self, command: TsL3EcdsaMaskSignCommand
+    ) -> TsL3EcdsaMaskSignResult:
+        config = self.config.cfg_uap_ecdsa_sign
+        self._check_ranged_access_privileges(
+            (slot := command.slot.value),
+            [
+                ("ecdsa_ecckey_slot_0_7", config.ecdsa_ecckey_slot_0_7),
+                ("ecdsa_ecckey_slot_8_15", config.ecdsa_ecckey_slot_8_15),
+                ("ecdsa_ecckey_slot_16_23", config.ecdsa_ecckey_slot_16_23),
+                ("ecdsa_ecckey_slot_24_31", config.ecdsa_ecckey_slot_24_31),
+            ],
+            raise_on_failure=L3ProcessingErrorUnauthorized,
+        )
+
+        msg_hash = command.msg_hash.to_bytes()
+        mask_bytes = command.mask.to_bytes()
+        try:
+            r, s = self.r_ecc_keys.ecdsa_mask_sign(
+                slot, msg_hash, mask_bytes,
+                self.session.handshake_hash,
+                self.session.nonce_resp.to_bytes(4, byteorder="little"),
+            )
+        except (ECCKeyDoesNotExistInSlotError, CurveMismatchError, MaskInvalidError,
+                ScalarZeroError) as exc:
+            self.logger.info(exc)
+            raise L3ProcessingError(
+                result=TsL3EcdsaMaskSignResult.ResultEnum.INVALID_KEY
+            ) from None
+        except SignatureFailedError as exc:
+            raise L3ProcessingErrorFail(exc) from None
+
+        self.logger.debug("Signed message hash with masked ECDSA: r=%s; s=%s.", r, s)
+        return TsL3EcdsaMaskSignResult(result=L3ResultFieldEnum.OK, r=r, s=s)
+
+    def ts_l3_eddsa_mask_sign(
+        self, command: TsL3EddsaMaskSignCommand
+    ) -> TsL3EddsaMaskSignResult:
+        config = self.config.cfg_uap_eddsa_sign
+        self._check_ranged_access_privileges(
+            (slot := command.slot.value),
+            [
+                ("eddsa_ecckey_slot_0_7", config.eddsa_ecckey_slot_0_7),
+                ("eddsa_ecckey_slot_8_15", config.eddsa_ecckey_slot_8_15),
+                ("eddsa_ecckey_slot_16_23", config.eddsa_ecckey_slot_16_23),
+                ("eddsa_ecckey_slot_24_31", config.eddsa_ecckey_slot_24_31),
+            ],
+            raise_on_failure=L3ProcessingErrorUnauthorized,
+        )
+
+        msg_bytes = command.msg.to_bytes()
+        mask_bytes = command.mask.to_bytes()
+        try:
+            r, s = self.r_ecc_keys.eddsa_mask_sign(
+                slot, msg_bytes, mask_bytes,
+                self.session.handshake_hash,
+                self.session.nonce_resp.to_bytes(4, byteorder="little"),
+            )
+        except (ECCKeyDoesNotExistInSlotError, CurveMismatchError, MaskInvalidError,
+                ScalarZeroError) as exc:
+            self.logger.info(exc)
+            raise L3ProcessingError(
+                result=TsL3EddsaMaskSignResult.ResultEnum.INVALID_KEY
+            ) from None
+
+        self.logger.debug("Signed message with masked EdDSA: r=%s; s=%s.", r, s)
+        return TsL3EddsaMaskSignResult(result=L3ResultFieldEnum.OK, r=r, s=s)
 
     def ts_l3_mac_and_destroy(
         self, command: TsL3MacAndDestroyCommand

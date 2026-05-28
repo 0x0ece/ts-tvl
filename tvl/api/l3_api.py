@@ -53,10 +53,16 @@ class L3Enum(HexReprIntEnum):
     """Read Public part of ECC Key"""
     ECC_KEY_ERASE = 0x63
     """Erase ECC Key slot"""
+    ECC_KEY_MASK_READ = 0x64
+    """Read Public part of ECC Key with mask: pub = (priv XOR mask) * G"""
     ECDSA_SIGN = 0x70
     """ECDSA Sign"""
+    ECDSA_MASK_SIGN = 0x72
+    """ECDSA Sign with mask: signs with (priv XOR mask) mod q"""
     EDDSA_SIGN = 0x71
     """EDDSA Sign"""
+    EDDSA_MASK_SIGN = 0x73
+    """EDDSA Sign with mask: signs with (s XOR mask) where s is the stored Ed25519 scalar"""
     MCOUNTER_INIT = 0x80
     """Monotonic Counter init"""
     MCOUNTER_UPDATE = 0x81
@@ -395,6 +401,71 @@ class TsL3EddsaSignResult(APIL3Result, id=L3Enum.EDDSA_SIGN):
     """EdDSA signature - The S part"""
 
 
+# ---------------------------------------------------------------------------
+#  Masked ECC operations — added 2026-05-28
+#
+#  Three new commands: ECC_KEY_MASK_READ (0x64), ECDSA_MASK_SIGN (0x72),
+#  EDDSA_MASK_SIGN (0x73). All take a 32-byte mask; chip XORs the slot's
+#  scalar with the mask before the operation. Mask MUST satisfy
+#  mask[0] & 0x07 == 0 AND mask[31] & 0xE0 == 0 (i.e. integer bits 0..2 and
+#  253..255 zero — preserves Ed25519 clamping invariants).
+# ---------------------------------------------------------------------------
+
+class TsL3EccKeyMaskReadCommand(APIL3Command, id=L3Enum.ECC_KEY_MASK_READ):
+    slot: U16Scalar  # ECC Key slot
+    """The slot to read the public ECC Key from. Valid values are 0 - 31."""
+    padding: U8Array = datafield(size=13, default=AUTO)  # Padding
+    mask: U8Array = datafield(size=32)  # Mask XORed into the slot's private scalar
+
+
+class TsL3EccKeyMaskReadResult(APIL3Result, id=L3Enum.ECC_KEY_MASK_READ):
+    class ResultEnum(HexReprIntEnum):
+        INVALID_KEY = 0x12
+        """Slot key is invalid, or mask violates the bit-zero constraints, or
+        (priv XOR mask) reduces to zero."""
+    curve: U8Scalar
+    class CurveEnum(HexReprIntEnum):
+        P256 = 0x01
+        ED25519 = 0x02
+    origin: U8Scalar
+    class OriginEnum(HexReprIntEnum):
+        ECC_KEY_GENERATE = 0x01
+        ECC_KEY_STORE = 0x02
+    padding: U8Array = datafield(size=13, default=AUTO)
+    pub_key: U8Array = datafield(min_size=32, max_size=64)
+
+
+class TsL3EcdsaMaskSignCommand(APIL3Command, id=L3Enum.ECDSA_MASK_SIGN):
+    slot: U16Scalar
+    padding: U8Array = datafield(size=13, default=AUTO)
+    msg_hash: U8Array = datafield(size=32)
+    mask: U8Array = datafield(size=32)
+
+
+class TsL3EcdsaMaskSignResult(APIL3Result, id=L3Enum.ECDSA_MASK_SIGN):
+    class ResultEnum(HexReprIntEnum):
+        INVALID_KEY = 0x12
+    padding: U8Array = datafield(size=15, default=AUTO)
+    r: U8Array = datafield(size=32)
+    s: U8Array = datafield(size=32)
+
+
+class TsL3EddsaMaskSignCommand(APIL3Command, id=L3Enum.EDDSA_MASK_SIGN):
+    slot: U16Scalar
+    padding: U8Array = datafield(size=13, default=AUTO)
+    # mask comes BEFORE msg so the variable-length tail stays last on the wire
+    mask: U8Array = datafield(size=32)
+    msg: U8Array = datafield(min_size=0, max_size=4096)
+
+
+class TsL3EddsaMaskSignResult(APIL3Result, id=L3Enum.EDDSA_MASK_SIGN):
+    class ResultEnum(HexReprIntEnum):
+        INVALID_KEY = 0x12
+    padding: U8Array = datafield(size=15, default=AUTO)
+    r: U8Array = datafield(size=32)
+    s: U8Array = datafield(size=32)
+
+
 class TsL3McounterInitCommand(APIL3Command, id=L3Enum.MCOUNTER_INIT):
     mcounter_index: U16Scalar  # Index of Monotonic Counter
     """The index of the Monotonic Counter to initialize. Valid values are 0 -
@@ -634,6 +705,31 @@ class L3API(BaseModel):
         command: TsL3EddsaSignCommand
     ) -> L3Result:
         """Command to sign a message with an EdDSA algorithm."""
+        raise NotImplementedError("TODO")
+
+    @api("l3_api")
+    def ts_l3_ecc_key_mask_read(
+        self,
+        command: TsL3EccKeyMaskReadCommand
+    ) -> L3Result:
+        """Read the public key for (priv XOR mask) from a slot. Mask bits
+        0..2 and 253..255 must be zero."""
+        raise NotImplementedError("TODO")
+
+    @api("l3_api")
+    def ts_l3_ecdsa_mask_sign(
+        self,
+        command: TsL3EcdsaMaskSignCommand
+    ) -> L3Result:
+        """ECDSA-sign a message hash using (priv XOR mask) as the signing scalar."""
+        raise NotImplementedError("TODO")
+
+    @api("l3_api")
+    def ts_l3_eddsa_mask_sign(
+        self,
+        command: TsL3EddsaMaskSignCommand
+    ) -> L3Result:
+        """EdDSA-sign a message using (s XOR mask) as the Ed25519 scalar."""
         raise NotImplementedError("TODO")
 
     @api("l3_api")
